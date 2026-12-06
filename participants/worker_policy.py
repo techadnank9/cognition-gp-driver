@@ -11,7 +11,7 @@ from .model import make_policy
 from .rookie_policy import CHECKPOINT_NAME as ROOKIE_CHECKPOINT_NAME, Driver as RookieDriver
 from .sim_adapter import Observation as ToyObservation, PracticeSim
 from .track_model import TrackPolicy, load_track_policy
-from .tyre_strategy import choose_starting_tyre as default_starting_tyre
+from .tyre_strategy import choose_pit_compound, choose_starting_tyre as default_starting_tyre, recommend_pit_action
 
 
 class Driver:
@@ -52,6 +52,36 @@ class Driver:
         self._recent_track_speeds.clear()
 
     def drive(self, observation: Observation) -> Action:
+        action = self._drive(observation)
+        try:
+            pit, compound = self._pit_decision(observation)
+        except Exception:
+            pit, compound = False, None
+        if pit:
+            return Action(action.steering_rad, action.target_speed_mps, pit_request=True, pit_compound=compound)
+        return action
+
+    def _pit_decision(self, observation: Observation) -> tuple[bool, str | None]:
+        situation = getattr(observation, "situation", None)
+        if situation is None or not situation.pit_window_open or situation.pit_requested:
+            return False, None
+        pit, compound = recommend_pit_action(observation)
+        if pit:
+            return pit, compound
+        # A race without a stop scores zero: serve it by mid-race at the latest.
+        if not situation.mandatory_stop_served and situation.lap >= max(2, situation.total_laps // 2):
+            current = getattr(situation, "tyre_compound", "medium")
+            used = tuple(getattr(situation, "compounds_used", (current,)))
+            return True, choose_pit_compound(
+                current_compound=current,
+                compounds_used=used,
+                remaining_laps=max(1, situation.total_laps - situation.lap),
+                track_degradation=float(getattr(situation, "track_degradation", 1.0)),
+                total_laps=situation.total_laps,
+            )
+        return False, None
+
+    def _drive(self, observation: Observation) -> Action:
         if isinstance(self.policy, (GrandPrixDriver, RookieDriver)):
             return self.policy.drive(observation)
         if isinstance(self.policy, TrackPolicy):
